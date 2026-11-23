@@ -120,6 +120,10 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 
 func StopVKTurnPrototype(id int64) { vkturn.StopSession(id) }
 
+func UpdateVKTurnPrototypePath(id int64, interfaceIndex int32) bool {
+	return vkturn.UpdateSessionPath(id, interfaceIndex)
+}
+
 func CancelVKTurnPrototype() { vkturn.CancelSessions() }
 
 // BeginVKTurnPrototype must run before asynchronous bootstrap dispatch.

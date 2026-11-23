@@ -17,9 +17,14 @@ import (
 )
 
 var sessionsMu sync.Mutex
-var sessions = make(map[int64]*proxy.Proxy)
+var sessions = make(map[int64]*session)
 var nextSession atomic.Int64
 var generation int64
+
+type session struct {
+	proxy         *proxy.Proxy
+	physicalIndex int32 // 0 before the first report, -1 while no physical path is usable.
+}
 
 func BeginSession() int64 {
 	sessionsMu.Lock()
@@ -35,17 +40,35 @@ func AddSession(p *proxy.Proxy, expectedGeneration int64) (int64, error) {
 		return 0, fmt.Errorf("VK TURN startup cancelled")
 	}
 	id := nextSession.Add(1)
-	sessions[id] = p
+	sessions[id] = &session{proxy: p}
 	sessionsMu.Unlock()
 	return id, nil
 }
+
+// UpdateSessionPath restarts old transport connections when a physical route becomes usable.
+func UpdateSessionPath(id int64, interfaceIndex int32) bool {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	s := sessions[id]
+	if s == nil {
+		return false
+	}
+	previous := s.physicalIndex
+	s.physicalIndex = interfaceIndex
+	if previous == 0 || interfaceIndex <= 0 || previous == interfaceIndex {
+		return false
+	}
+	s.proxy.OnPathUp()
+	return true
+}
+
 func StopSession(id int64) {
 	sessionsMu.Lock()
-	p := sessions[id]
+	s := sessions[id]
 	delete(sessions, id)
 	sessionsMu.Unlock()
-	if p != nil {
-		p.StopWithTimeout(3 * time.Second)
+	if s != nil {
+		s.proxy.StopWithTimeout(3 * time.Second)
 	}
 }
 
@@ -62,12 +85,12 @@ func RegisterOutbound(registry *outbound.Registry) {
 }
 func NewOutbound(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options Options) (adapter.Outbound, error) {
 	sessionsMu.Lock()
-	p := sessions[options.Session]
+	s := sessions[options.Session]
 	sessionsMu.Unlock()
-	if p == nil {
+	if s == nil {
 		return nil, fmt.Errorf("VK TURN session is not prepared")
 	}
-	return &Outbound{Adapter: outbound.NewAdapter("vk-turn-transport", tag, []string{N.NetworkUDP}, nil), proxy: p}, nil
+	return &Outbound{Adapter: outbound.NewAdapter("vk-turn-transport", tag, []string{N.NetworkUDP}, nil), proxy: s.proxy}, nil
 }
 func (o *Outbound) DialContext(_ context.Context, network string, _ M.Socksaddr) (net.Conn, error) {
 	if network != N.NetworkUDP {
@@ -95,10 +118,10 @@ func CancelSessions() {
 
 func SessionStats(id int64) proxy.Stats {
 	sessionsMu.Lock()
-	p := sessions[id]
+	s := sessions[id]
 	sessionsMu.Unlock()
-	if p == nil {
+	if s == nil {
 		return proxy.Stats{}
 	}
-	return p.GetStats()
+	return s.proxy.GetStats()
 }

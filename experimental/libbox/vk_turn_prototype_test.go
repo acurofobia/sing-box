@@ -1,7 +1,9 @@
 package libbox
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -57,5 +59,14 @@ func TestVLESSPrototypeFailoverValidatesPolicyAndRejectsMixedInput(t *testing.T)
 	data, _ = json.Marshal(input)
 	if _, err := StartVKTurnPrototype(string(data)); err == nil {
 		t.Fatal("mixed legacy and failover inputs accepted")
+	}
+}
+
+func TestCancelledCommandServerRejectsStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	server := &CommandServer{ctx: ctx, cancel: cancel}
+	server.CancelServiceStart()
+	if err := server.StartOrReloadService(`{}`, &OverrideOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled start: %v", err)
 	}
 }

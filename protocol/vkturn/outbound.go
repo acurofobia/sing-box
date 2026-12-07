@@ -24,7 +24,8 @@ var generation int64
 
 type session struct {
 	proxy         *proxy.Proxy
-	physicalIndex int32 // 0 before the first report, -1 while no physical path is usable.
+	physicalIndex int32  // 0 before the first report, -1 while no physical path is usable.
+	pathSignature string // optional gateway/route identity to detect same-interface Wi-Fi roaming.
 }
 
 func BeginSession() int64 {
@@ -64,6 +65,13 @@ func AddSession(p *proxy.Proxy, expectedGeneration int64) (int64, error) {
 
 // UpdateSessionPath restarts old transport connections when a physical route becomes usable.
 func UpdateSessionPath(id int64, interfaceIndex int32) bool {
+	return UpdateSessionPathSignature(id, interfaceIndex, "")
+}
+
+// UpdateSessionPathSignature tracks both interface index and an optional gateway
+// signature so Wi-Fi A -> Wi-Fi B roaming on the same interface index (en0)
+// also triggers OnPathUp().
+func UpdateSessionPathSignature(id int64, interfaceIndex int32, pathSignature string) bool {
 	sessionsMu.Lock()
 	defer sessionsMu.Unlock()
 	s := sessions[id]
@@ -71,8 +79,19 @@ func UpdateSessionPath(id int64, interfaceIndex int32) bool {
 		return false
 	}
 	previous := s.physicalIndex
+	previousSig := s.pathSignature
 	s.physicalIndex = interfaceIndex
-	if previous == 0 || interfaceIndex <= 0 || previous == interfaceIndex {
+	if interfaceIndex <= 0 {
+		s.pathSignature = ""
+		return false
+	}
+	s.pathSignature = pathSignature
+	if previous == 0 {
+		return false
+	}
+	sameIndex := previous == interfaceIndex
+	sameSignature := pathSignature == "" || previousSig == "" || previousSig == pathSignature
+	if sameIndex && sameSignature {
 		return false
 	}
 	s.proxy.OnPathUp()
@@ -198,4 +217,18 @@ func BrokerHealth(id int64) proxy.BrokerHealthSnapshot {
 		return proxy.BrokerHealthSnapshot{}
 	}
 	return s.proxy.BrokerHealth()
+}
+
+// NotifyWake signals a live TURN session that the device woke from sleep so it
+// can immediately verify TURN allocation expiry and trigger fast recovery
+// without tearing down the TUN/WireGuard interface.
+func NotifyWake(id, expectedGeneration int64) bool {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	s := sessions[id]
+	if s == nil || expectedGeneration != generation || s.proxy.Stopped() {
+		return false
+	}
+	s.proxy.WakeHealthCheck()
+	return true
 }

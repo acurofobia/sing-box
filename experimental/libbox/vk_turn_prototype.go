@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -124,6 +125,7 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 			PeerAddr         string            `json:"peer_addr"`
 			UseUDP           *bool             `json:"use_udp"`
 			AllowTCPFallback *bool             `json:"allow_tcp_fallback"`
+			AllowUDPFallback *bool             `json:"allow_udp_fallback"`
 			UseWrapA         *bool             `json:"use_wrap_a"`
 			Password         string            `json:"wrap_a_password"`
 			DeviceID         string            `json:"device_id"`
@@ -174,7 +176,7 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if numConns > len(lease.Servers) {
 		numConns = len(lease.Servers)
 	}
-	useUDP := true
+	useUDP := false
 	if pc.UseUDP != nil {
 		useUDP = *pc.UseUDP
 	}
@@ -182,11 +184,16 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if pc.AllowTCPFallback != nil {
 		allowTCPFallback = *pc.AllowTCPFallback
 	}
+	allowUDPFallback := true
+	if pc.AllowUDPFallback != nil {
+		allowUDPFallback = *pc.AllowUDPFallback
+	}
 	prototypeLogs.reset([]string{pc.Password, pc.DeviceID, lease.Username, lease.Credential, lease.LeaseID})
 	p := proxy.NewProxy(proxy.Config{
 		PeerAddr:         pc.PeerAddr,
 		UseUDP:           useUDP,
 		AllowTCPFallback: allowTCPFallback,
+		AllowUDPFallback: allowUDPFallback,
 		UseWrapA:         true,
 		WrapAPassword:    pc.Password,
 		DeviceID:         pc.DeviceID,
@@ -221,14 +228,20 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if err != nil || len(publicKey) != 32 {
 		return nil, fmt.Errorf("invalid provisioned public key")
 	}
+	if !isValidProvisionAddress(provision.Address) {
+		return nil, fmt.Errorf("invalid provisioned tunnel address")
+	}
+	// Accept server-provisioned MTU in [1000..1400] (matching anton48/vk-turn-proxy-ios
+	// TunnelMTU bounds), defaulting to 1280. BuildConfiguration aligns TUN MTU to wg.MTU.
+	const turnWireGuardDefaultMTU = 1280
 	wg := vkturn.WireGuardConfig{
 		PrivateKey: base64.StdEncoding.EncodeToString(privateKey),
 		PublicKey:  base64.StdEncoding.EncodeToString(publicKey),
 		Address:    provision.Address,
 		MTU:        provision.MTU,
 	}
-	if wg.MTU < 1280 || wg.MTU > 1500 {
-		wg.MTU = 1280
+	if wg.MTU < 1000 || wg.MTU > 1400 {
+		wg.MTU = turnWireGuardDefaultMTU
 	}
 	text, err := vkturn.BuildConfiguration(settings.Route, &wg, id)
 	if err != nil {
@@ -262,6 +275,28 @@ func UpdateVKTurnPrototypePath(id int64, interfaceIndex int32) bool {
 	return vkturn.UpdateSessionPath(id, interfaceIndex)
 }
 
+func UpdateVKTurnPrototypePathSignature(id int64, interfaceIndex int32, pathSignature string) bool {
+	return vkturn.UpdateSessionPathSignature(id, interfaceIndex, pathSignature)
+}
+
+func NotifyVKTurnWake(id, generation int64) bool {
+	return vkturn.NotifyWake(id, generation)
+}
+
+func isValidProvisionAddress(address string) bool {
+	trimmed := strings.TrimSpace(address)
+	if trimmed == "" {
+		return false
+	}
+	if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+		return prefix.IsValid()
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.IsValid()
+	}
+	return false
+}
+
 func CancelVKTurnPrototype() {
 	prototypeLogs.Lock()
 	prototypeLogs.active = false
@@ -277,14 +312,15 @@ func BeginVKTurnPrototype() int64 {
 }
 
 type VKTurnPrototypeStats struct {
-	ActiveConnections      int32
-	TxBytes                int64
-	RxBytes                int64
-	Error                  string
-	BrokerNeedsRotation    bool
+	ActiveConnections       int32
+	TxBytes                 int64
+	RxBytes                 int64
+	Error                   string
+	BrokerNeedsRotation     bool
 	BrokerFailedServersJSON string
-	BrokerAuthError        string
-	BrokerUsingTCPFallback bool
+	BrokerAuthError         string
+	BrokerUsingTCPFallback  bool
+	BrokerUsingUDPFallback  bool
 }
 
 func GetVKTurnPrototypeStats(id int64) *VKTurnPrototypeStats {
@@ -297,14 +333,15 @@ func GetVKTurnPrototypeStats(id int64) *VKTurnPrototypeStats {
 		}
 	}
 	return &VKTurnPrototypeStats{
-		ActiveConnections:      s.ActiveConns,
-		TxBytes:                s.TxBytes,
-		RxBytes:                s.RxBytes,
-		Error:                  vkturn.SessionError(id),
-		BrokerNeedsRotation:    health.NeedsRotation,
+		ActiveConnections:       s.ActiveConns,
+		TxBytes:                 s.TxBytes,
+		RxBytes:                 s.RxBytes,
+		Error:                   vkturn.SessionError(id),
+		BrokerNeedsRotation:     health.NeedsRotation,
 		BrokerFailedServersJSON: failedJSON,
-		BrokerAuthError:        health.AuthError,
-		BrokerUsingTCPFallback: health.UsingTCPFallback,
+		BrokerAuthError:         health.AuthError,
+		BrokerUsingTCPFallback:  health.UsingTCPFallback,
+		BrokerUsingUDPFallback:  health.UsingUDPFallback,
 	}
 }
 
